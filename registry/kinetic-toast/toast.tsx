@@ -20,7 +20,7 @@ import {
 import { Kinetic } from "./kinetic";
 import type { KineticOptions, KineticPosition, KineticState } from "./types";
 
-const pillAlign = (pos: KineticPosition) =>
+const pillAlign = (pos: KineticPosition): "left" | "center" | "right" =>
 	pos.includes("right") ? "right" : pos.includes("center") ? "center" : "left";
 const expandDir = (pos: KineticPosition) =>
 	pos.startsWith("top") ? ("bottom" as const) : ("top" as const);
@@ -129,21 +129,48 @@ const syncMountedDefaults = () => {
 	store.options = defaults?.options;
 };
 
+let idPrefix: string | undefined;
 let idCounter = 0;
-const generateId = () =>
-	`${++idCounter}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const generateId = () => {
+	idPrefix ??= `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-`;
+	return `${idPrefix}${++idCounter}`;
+};
 
-const timeoutKey = (t: KineticItem) => `${t.id}:${t.instanceId}`;
+let instanceCounter = 0;
+const nextInstanceId = () => `${++instanceCounter}`;
 
 /* ------------------------------- Toast API -------------------------------- */
 
 const dismissPosition = (pos: KineticPosition) => {
-	const live = store.getSnapshot().filter(
-		(t) => (t.position ?? store.position) === pos && !t.exiting,
-	);
-	for (const item of live) {
-		dismissToast(item.id, item.instanceId);
-	}
+	const targets = new Map<string, string>();
+	store.update((prev) => {
+		let changed = false;
+		const next = prev.map((t) => {
+			if ((t.position ?? store.position) === pos && !t.exiting) {
+				targets.set(t.id, t.instanceId);
+				changed = true;
+				return { ...t, exiting: true };
+			}
+			return t;
+		});
+		return changed ? next : prev;
+	});
+
+	if (targets.size === 0) return;
+
+	setTimeout(() => {
+		store.update((prev) => {
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (targets.get(t.id) === t.instanceId) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		});
+	}, EXIT_DURATION);
 };
 
 const dismissToast = (id: string, instanceId?: string) => {
@@ -161,15 +188,19 @@ const dismissToast = (id: string, instanceId?: string) => {
 		),
 	);
 
-	setTimeout(
-		() =>
-			store.update((prev) =>
-				prev.filter(
-					(t) => !(t.id === id && t.instanceId === currentInstanceId),
-				),
-			),
-		EXIT_DURATION,
-	);
+	setTimeout(() => {
+		store.update((prev) => {
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (t.id === id && t.instanceId === currentInstanceId) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		});
+	}, EXIT_DURATION);
 };
 
 const resolveAutopilot = (
@@ -190,26 +221,48 @@ const resolveAutopilot = (
 		: {};
 };
 
-const mergeOptions = (options: InternalKineticOptions) => ({
-	...store.options,
-	...options,
-	styles: { ...store.options?.styles, ...options.styles },
-});
+const mergeStyles = (
+	base?: KineticOptions["styles"],
+	override?: KineticOptions["styles"],
+) => {
+	if (!base) return override;
+	if (!override) return base;
+	return { ...base, ...override };
+};
 
 const buildKineticItem = (
-	merged: InternalKineticOptions,
+	options: InternalKineticOptions,
+	state: KineticState | undefined,
 	id: string,
 	fallbackPosition?: KineticPosition,
 	promiseToken?: string,
 ): KineticItem => {
-	const duration = merged.duration ?? DEFAULT_TOAST_DURATION;
-	const auto = resolveAutopilot(merged, duration);
+	const resolvedDuration =
+		options.duration !== undefined
+			? options.duration
+			: store.options?.duration;
+	const duration = resolvedDuration ?? DEFAULT_TOAST_DURATION;
+	const autopilot =
+		options.autopilot !== undefined
+			? options.autopilot
+			: store.options?.autopilot;
+	const auto = resolveAutopilot({ autopilot }, duration);
+	const styles = mergeStyles(store.options?.styles, options.styles);
 	return {
-		...merged,
+		...store.options,
+		...options,
+		duration: resolvedDuration,
+		autopilot,
+		state,
+		styles,
 		id,
-		instanceId: generateId(),
+		instanceId: nextInstanceId(),
 		promiseToken,
-		position: merged.position ?? fallbackPosition ?? store.position,
+		position:
+			options.position ??
+			store.options?.position ??
+			fallbackPosition ??
+			store.position,
 		autoExpandDelayMs: auto.expandDelayMs,
 		autoCollapseDelayMs: auto.collapseDelayMs,
 		createdAt: Date.now(),
@@ -227,36 +280,70 @@ const resolveMaxAge = (
 
 const createToast = (
 	options: InternalKineticOptions,
+	state?: KineticState,
 	promiseToken?: string,
 ) => {
-	const live = store.getSnapshot().filter((t) => !t.exiting);
-	const merged = mergeOptions(options);
+	const resolvedId = options.id ?? store.options?.id;
+	const hasExplicitId = resolvedId !== undefined;
+	const id = resolvedId ?? generateId();
 
-	const id = merged.id ?? generateId();
-	const prev = live.find((t) => t.id === id);
-	const resolvedState = merged.state ?? merged.type;
+	let prev: KineticItem | undefined;
+	if (hasExplicitId) {
+		const snap = store.getSnapshot();
+		for (let i = 0; i < snap.length; i++) {
+			const t = snap[i];
+			if (!t.exiting && t.id === id) {
+				prev = t;
+				break;
+			}
+		}
+	}
+	const resolvedState = state ?? options.state ?? options.type ?? store.options?.type;
 	const nextPromiseToken =
 		promiseToken ??
 		(prev?.promiseToken && resolvedState === "loading"
 			? prev.promiseToken
 			: undefined);
-	const item = buildKineticItem(merged, id, prev?.position, nextPromiseToken);
+	const item = buildKineticItem(
+		options,
+		state ?? options.state,
+		id,
+		prev?.position,
+		nextPromiseToken,
+	);
 
-	if (prev) {
+	if (!hasExplicitId) {
+		store.update((p) => [...p, item]);
+	} else if (prev) {
 		store.update((p) => p.map((t) => (t.id === id ? item : t)));
 	} else {
-		store.update((p) => [...p.filter((t) => t.id !== id), item]);
+		store.update((p) => {
+			let hasSameId = false;
+			for (let i = 0; i < p.length; i++) {
+				if (p[i].id === id) {
+					hasSameId = true;
+					break;
+				}
+			}
+			return hasSameId
+				? [...p.filter((t) => t.id !== id), item]
+				: [...p, item];
+		});
 	}
 	return {
 		id,
 		instanceId: item.instanceId,
-		duration: merged.duration ?? DEFAULT_TOAST_DURATION,
+		duration:
+			options.duration !== undefined
+				? options.duration
+				: (store.options?.duration ?? DEFAULT_TOAST_DURATION),
 	};
 };
 
 const updateToast = (
 	id: string,
 	options: InternalKineticOptions,
+	state: KineticState,
 	expectedPromiseToken?: string,
 ) => {
 	const existing = store.getSnapshot().find(
@@ -267,7 +354,7 @@ const updateToast = (
 	);
 	if (!existing || existing.exiting) return;
 
-	const item = buildKineticItem(mergeOptions(options), id, existing.position);
+	const item = buildKineticItem(options, state, id, existing.position);
 	store.update((prev) =>
 		prev.map((toast) =>
 			toast.id === id && toast.instanceId === existing.instanceId ? item : toast,
@@ -284,14 +371,12 @@ export interface KineticPromiseOptions<T = unknown> {
 }
 
 export const kinetic = {
-	show: (opts: KineticOptions) => createToast({ ...opts, state: opts.type }).id,
-	success: (opts: KineticOptions) =>
-		createToast({ ...opts, state: "success" }).id,
-	error: (opts: KineticOptions) => createToast({ ...opts, state: "error" }).id,
-	warning: (opts: KineticOptions) =>
-		createToast({ ...opts, state: "warning" }).id,
-	info: (opts: KineticOptions) => createToast({ ...opts, state: "info" }).id,
-	action: (opts: KineticOptions) => createToast({ ...opts, state: "action" }).id,
+	show: (opts: KineticOptions) => createToast(opts, opts.type).id,
+	success: (opts: KineticOptions) => createToast(opts, "success").id,
+	error: (opts: KineticOptions) => createToast(opts, "error").id,
+	warning: (opts: KineticOptions) => createToast(opts, "warning").id,
+	info: (opts: KineticOptions) => createToast(opts, "info").id,
+	action: (opts: KineticOptions) => createToast(opts, "action").id,
 
 	promise: <T,>(
 		promise: Promise<T> | (() => Promise<T>),
@@ -301,7 +386,6 @@ export const kinetic = {
 		const { id } = createToast(
 			{
 				...opts.loading,
-				state: "loading",
 				duration: null,
 				// Long-running promises must not be killed by the navigation
 				// history cap. Callers can still opt back in by passing
@@ -309,13 +393,14 @@ export const kinetic = {
 				maxAge: opts.loading.maxAge ?? null,
 				position: opts.position ?? opts.loading.position,
 			},
+			"loading",
 			promiseToken,
 		);
 
 		const showError = (err: unknown) => {
 			const errorOpts =
 				typeof opts.error === "function" ? opts.error(err) : opts.error;
-			updateToast(id, { ...errorOpts, state: "error", id }, promiseToken);
+			updateToast(id, errorOpts, "error", promiseToken);
 		};
 
 		let p: Promise<T>;
@@ -330,13 +415,13 @@ export const kinetic = {
 			if (opts.action) {
 				const actionOpts =
 					typeof opts.action === "function" ? opts.action(data) : opts.action;
-				updateToast(id, { ...actionOpts, state: "action", id }, promiseToken);
+				updateToast(id, actionOpts, "action", promiseToken);
 			} else {
 				const successOpts =
 					typeof opts.success === "function"
 						? opts.success(data)
 						: opts.success;
-				updateToast(id, { ...successOpts, state: "success", id }, promiseToken);
+				updateToast(id, successOpts, "success", promiseToken);
 			}
 		}).catch(showError);
 
@@ -346,19 +431,49 @@ export const kinetic = {
 	dismiss: dismissToast,
 
 	clear: (position?: KineticPosition) =>
-		store.update((prev) =>
-			position ? prev.filter((t) => t.position !== position) : [],
-		),
+		store.update((prev) => {
+			if (prev.length === 0) return prev;
+			if (!position) return [];
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (t.position === position) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		}),
 };
 
 /* ------------------------------ Toaster Component ------------------------- */
+
+const prefersReducedMotionQuery = "(prefers-reduced-motion: reduce)";
+
+const getReducedMotionSnapshot = (): boolean => {
+	if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+		return false;
+	}
+	return window.matchMedia(prefersReducedMotionQuery).matches;
+};
+
+const subscribeReducedMotion = (listener: () => void) => {
+	if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+		return () => {};
+	}
+	const mq = window.matchMedia(prefersReducedMotionQuery);
+	mq.addEventListener("change", listener);
+	return () => mq.removeEventListener("change", listener);
+};
 
 function useResolvedTheme(
 	theme: "light" | "dark" | "system" | undefined,
 ): "light" | "dark" {
 	const [resolved, setResolved] = useState<"light" | "dark">(() => {
 		if (theme === "light" || theme === "dark") return theme;
-		if (typeof window === "undefined") return "light";
+		if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+			return "light";
+		}
 		return window.matchMedia("(prefers-color-scheme: dark)").matches
 			? "dark"
 			: "light";
@@ -367,6 +482,9 @@ function useResolvedTheme(
 	useEffect(() => {
 		if (theme === "light" || theme === "dark") {
 			setResolved(theme);
+			return;
+		}
+		if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
 			return;
 		}
 		const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -392,6 +510,11 @@ export function Toaster({
 	style,
 }: KineticToasterProps) {
 	const resolvedTheme = useResolvedTheme(theme);
+	const prefersReducedMotion = useSyncExternalStore(
+		subscribeReducedMotion,
+		getReducedMotionSnapshot,
+		() => false,
+	);
 	const toasts = useSyncExternalStore(
 		store.subscribe,
 		store.getSnapshot,
@@ -411,6 +534,9 @@ export function Toaster({
 	const listRef = useRef(toasts);
 	const latestRef = useRef<string | undefined>(undefined);
 	const liveHoverIdsRef = useRef(new Map<string, string>());
+	const prevMaxAgeRef = useRef(maxAge);
+	const selectedIdsRef = useRef(selectedIds);
+	selectedIdsRef.current = selectedIds;
 	const defaultsRef = useRef({ position, options });
 	const handlersCache = useRef(
 		new Map<
@@ -421,6 +547,15 @@ export function Toaster({
 				enter: MouseEventHandler<HTMLDivElement>;
 				leave: MouseEventHandler<HTMLDivElement>;
 				dismiss: () => void;
+			}
+		>(),
+	);
+	const viewportHandlersCache = useRef(
+		new Map<
+			KineticPosition,
+			{
+				navigate: (dir: -1 | 1) => void;
+				clear: () => void;
 			}
 		>(),
 	);
@@ -461,9 +596,10 @@ export function Toaster({
 	const schedule = useCallback((items: readonly KineticItem[]) => {
 		if (hoveredKeysRef.current.size > 0) return;
 
-		for (const item of items) {
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
 			if (item.exiting) continue;
-			const key = timeoutKey(item);
+			const key = item.instanceId;
 			if (timersRef.current.has(key)) continue;
 
 			if (item.duration === null) continue;
@@ -479,9 +615,10 @@ export function Toaster({
 
 	const scheduleMaxAge = useCallback(
 		(items: readonly KineticItem[]) => {
-			for (const item of items) {
+			for (let i = 0; i < items.length; i++) {
+				const item = items[i];
 				if (item.exiting) continue;
-				const key = timeoutKey(item);
+				const key = item.instanceId;
 				if (maxAgeTimersRef.current.has(key)) continue;
 
 				const max = resolveMaxAge(item, maxAge);
@@ -512,7 +649,8 @@ export function Toaster({
 
 	const activePositions = useMemo(() => {
 		const map = new Map<KineticPosition, KineticItem[]>();
-		for (const toast of toasts) {
+		for (let i = 0; i < toasts.length; i++) {
+			const toast = toasts[i];
 			const pos = toast.position ?? position;
 			const items = map.get(pos);
 			if (items) {
@@ -523,50 +661,103 @@ export function Toaster({
 		}
 		return map;
 	}, [toasts, position]);
+	const activePositionsRef = useRef(activePositions);
+	activePositionsRef.current = activePositions;
 
 	useEffect(() => {
 		listRef.current = toasts;
 
-		const currentLive = toasts.filter((toast) => !toast.exiting);
-		latestRef.current = currentLive[currentLive.length - 1]?.id;
-		const livePositions = new Set(
-			currentLive.map((toast) => toast.position ?? position),
-		);
+		const currentLive: KineticItem[] = [];
+		const livePositions = new Set<KineticPosition>();
+		const liveInstanceIds = new Set<string>();
+		const toastIds = new Set<string>();
 
-		const toastKeys = new Set(currentLive.map(timeoutKey));
+		for (let i = 0; i < toasts.length; i++) {
+			const toast = toasts[i];
+			toastIds.add(toast.id);
+			if (!toast.exiting) {
+				currentLive.push(toast);
+				livePositions.add(toast.position ?? position);
+				liveInstanceIds.add(toast.instanceId);
+			}
+		}
+
+		latestRef.current = currentLive[currentLive.length - 1]?.id;
+
 		for (const [key, timer] of timersRef.current) {
-			if (!toastKeys.has(key)) {
+			if (!liveInstanceIds.has(key)) {
 				clearTimeout(timer);
 				timersRef.current.delete(key);
 			}
 		}
-		const toastIds = new Set(toasts.map((toast) => toast.id));
 		for (const id of handlersCache.current.keys()) {
 			if (!toastIds.has(id)) handlersCache.current.delete(id);
 		}
 
 		setSelectedIds((prev) => {
-			const next = { ...prev };
-			let changed = false;
-			for (const pos of Object.keys(prev) as KineticPosition[]) {
+			const keys = Object.keys(prev) as KineticPosition[];
+			if (keys.length === 0) return prev;
+			let next: Partial<Record<KineticPosition, string>> | undefined;
+			for (let i = 0; i < keys.length; i++) {
+				const pos = keys[i];
 				if (
 					!livePositions.has(pos) ||
 					!currentLive.some(
 						(toast) => toast.id === prev[pos] && (toast.position ?? position) === pos,
 					)
 				) {
+					if (!next) next = { ...prev };
 					delete next[pos];
-					changed = true;
 				}
 			}
-			return changed ? next : prev;
+			return next ?? prev;
 		});
 
-		// Recompute from the original creation time so maxAge changes take
-		// effect without extending the deadline of an existing toast.
-		clearAllMaxAgeTimers();
+		// Only rebuild all max-age timers when the Toaster `maxAge` prop
+		// changes; normal toast updates prune removed/exiting keys and
+		// schedule only newly added or replaced instances.
+		if (prevMaxAgeRef.current !== maxAge) {
+			prevMaxAgeRef.current = maxAge;
+			clearAllMaxAgeTimers();
+		} else {
+			for (const [key, timer] of maxAgeTimersRef.current) {
+				if (!liveInstanceIds.has(key)) {
+					clearTimeout(timer);
+					maxAgeTimersRef.current.delete(key);
+				}
+			}
+		}
 		scheduleMaxAge(toasts);
-	}, [toasts, scheduleMaxAge, clearAllMaxAgeTimers, position]);
+	}, [toasts, maxAge, scheduleMaxAge, clearAllMaxAgeTimers, position]);
+
+	const viewportModels = useMemo(
+		() =>
+			Array.from(activePositions, ([pos, items]) => {
+				const live: KineticItem[] = [];
+				for (let i = 0; i < items.length; i++) {
+					if (!items[i].exiting) live.push(items[i]);
+				}
+				const selected = selectedToast(
+					live.length > 0 ? live : items,
+					selectedIds[pos],
+				);
+				const showNav = navigation && live.length > 1 && !selected?.exiting;
+				const selIdx = selected
+					? live.findIndex((toast) => toast.id === selected.id)
+					: -1;
+				return {
+					pos,
+					items,
+					live,
+					pill: pillAlign(pos),
+					expand: expandDir(pos),
+					selected,
+					showNav,
+					selIdx,
+				};
+			}),
+		[activePositions, navigation, selectedIds],
+	);
 
 	const activeHover = useCallback(() => {
 		let active = latestRef.current;
@@ -578,31 +769,35 @@ export function Toaster({
 
 	useEffect(() => {
 		const liveHoverIds = new Map<string, string>();
-		const mountedHoverKeys = new Set<string>();
-		for (const [pos, items] of activePositions) {
-			const live = items.filter((toast) => !toast.exiting);
+		const hasHoverLocks = hoveredKeysRef.current.size > 0;
+		const mountedHoverKeys = hasHoverLocks ? new Set<string>() : null;
+		for (let i = 0; i < viewportModels.length; i++) {
+			const { pos, items, live, selected } = viewportModels[i];
 			if (navigation) {
 				const vKey = viewportKey(pos);
-				mountedHoverKeys.add(vKey);
-				const selected = selectedToast(live, selectedIds[pos]);
-				if (selected) liveHoverIds.set(vKey, selected.id);
+				if (mountedHoverKeys) mountedHoverKeys.add(vKey);
+				if (selected && !selected.exiting) liveHoverIds.set(vKey, selected.id);
 			} else {
-				for (const toast of items) {
-					mountedHoverKeys.add(toastHoverKey(pos, toast.id));
+				if (mountedHoverKeys) {
+					for (let j = 0; j < items.length; j++) {
+						mountedHoverKeys.add(toastHoverKey(pos, items[j].id));
+					}
 				}
-				for (const toast of live) {
-					liveHoverIds.set(toastHoverKey(pos, toast.id), toast.id);
+				for (let j = 0; j < live.length; j++) {
+					liveHoverIds.set(toastHoverKey(pos, live[j].id), live[j].id);
 				}
 			}
 		}
 		liveHoverIdsRef.current = liveHoverIds;
 
-		for (const key of hoveredKeysRef.current) {
-			if (!mountedHoverKeys.has(key)) hoveredKeysRef.current.delete(key);
+		if (mountedHoverKeys) {
+			for (const key of hoveredKeysRef.current) {
+				if (!mountedHoverKeys.has(key)) hoveredKeysRef.current.delete(key);
+			}
 		}
 		setActiveId(activeHover());
 		schedule(toasts);
-	}, [activeHover, activePositions, navigation, schedule, selectedIds, toasts]);
+	}, [activeHover, navigation, schedule, toasts, viewportModels]);
 
 	const getHandlers = useCallback(
 		(item: KineticItem, key = item.id) => {
@@ -635,8 +830,15 @@ export function Toaster({
 		[activeHover, clearAllTimers, schedule],
 	);
 
+	const viewportStyleCache = useMemo(
+		() => new Map<KineticPosition, CSSProperties | undefined>(),
+		// biome-ignore lint/correctness/useExhaustiveDependencies: reset cache when offset or style changes
+		[offset, style],
+	);
+
 	const getViewportStyle = useCallback(
 		(pos: KineticPosition): CSSProperties | undefined => {
+			if (viewportStyleCache.has(pos)) return viewportStyleCache.get(pos);
 			const s: CSSProperties = style ? { ...style } : {};
 
 			if (offset !== undefined) {
@@ -655,37 +857,93 @@ export function Toaster({
 				if (pos.endsWith("right") && o.right !== undefined) s.right = px(o.right);
 			}
 
-			return Object.keys(s).length > 0 ? s : undefined;
+			const computed = Object.keys(s).length > 0 ? s : undefined;
+			viewportStyleCache.set(pos, computed);
+			return computed;
 		},
-		[offset, style],
+		[viewportStyleCache, offset, style],
 	);
 
-	const navigate = (pos: KineticPosition, dir: -1 | 1) => {
-		const live = (activePositions.get(pos) ?? []).filter((toast) => !toast.exiting);
-		const current = selectedToast(live, selectedIds[pos]);
+	const navigate = useCallback((pos: KineticPosition, dir: -1 | 1) => {
+		const live = (activePositionsRef.current.get(pos) ?? []).filter(
+			(toast) => !toast.exiting,
+		);
+		const current = selectedToast(live, selectedIdsRef.current[pos]);
 		const currentIndex = current ? live.indexOf(current) : -1;
 		const nextIndex = Math.max(0, Math.min(live.length - 1, currentIndex + dir));
 		const next = live[nextIndex];
 		if (!next || next === current) return;
 
-		setSelectedIds((prev) => ({ ...prev, [pos]: next.id }));
+		setSelectedIds((prev) =>
+			prev[pos] === next.id ? prev : { ...prev, [pos]: next.id },
+		);
 		if (hoveredKeysRef.current.has(viewportKey(pos))) setActiveId(next.id);
-	};
+	}, []);
 
-	const viewports = Array.from(activePositions, ([pos, items]) => {
-		const pill = pillAlign(pos);
-		const expand = expandDir(pos);
-		const live = items.filter((t) => !t.exiting);
-		const selected = selectedToast(live.length > 0 ? live : items, selectedIds[pos]);
-		const showNav = navigation && live.length > 1 && !selected?.exiting;
-		const selIdx = live.findIndex((toast) => toast.id === selected?.id);
+	const getViewportHandlers = useCallback(
+		(pos: KineticPosition) => {
+			let cached = viewportHandlersCache.current.get(pos);
+			if (cached) return cached;
+			cached = {
+				navigate: (dir: -1 | 1) => navigate(pos, dir),
+				clear: () => dismissPosition(pos),
+			};
+			viewportHandlersCache.current.set(pos, cached);
+			return cached;
+		},
+		[navigate],
+	);
 
-		// In navigation mode, render ONE Kinetic per viewport with a stable
-		// React key so switching toasts via `<` `>` updates props on the same
-		// instance and triggers Kinetic's existing morph animation, rather
-		// than unmounting + remounting (which would re-render abruptly).
-		if (navigation && selected) {
-			const h = getHandlers(selected, viewportKey(pos));
+	const viewports = viewportModels.map(
+		({ pos, items, live, pill, expand, selected, showNav, selIdx }) => {
+			// In navigation mode, render ONE Kinetic per viewport with a stable
+			// React key so switching toasts via `<` `>` updates props on the same
+			// instance and triggers Kinetic's existing morph animation, rather
+			// than unmounting + remounting (which would re-render abruptly).
+			if (navigation && selected) {
+				const h = getHandlers(selected, viewportKey(pos));
+				const vh = getViewportHandlers(pos);
+				return (
+					<section
+						key={pos}
+						data-kinetic-viewport
+						data-position={pos}
+						data-theme={theme ? resolvedTheme : undefined}
+						aria-live="polite"
+						style={getViewportStyle(pos)}
+					>
+						<Kinetic
+							key={`viewport-${pos}`}
+							id={selected.id}
+							state={selected.state}
+							title={selected.title}
+							description={selected.description}
+							position={pill}
+							expand={expand}
+							icon={selected.icon}
+							fill={selected.fill}
+							styles={selected.styles}
+							button={selected.button}
+							roundness={selected.roundness}
+							exiting={selected.exiting}
+							reducedMotion={prefersReducedMotion}
+							autoExpandDelayMs={selected.autoExpandDelayMs}
+							autoCollapseDelayMs={selected.autoCollapseDelayMs}
+							refreshKey={selected.instanceId}
+							canExpand={activeId === undefined || activeId === selected.id}
+							closeButton={closeButton}
+							navIndex={showNav ? selIdx : undefined}
+							navTotal={showNav ? live.length : undefined}
+							onNavigate={vh.navigate}
+							onMouseEnter={h.enter}
+							onMouseLeave={h.leave}
+							onDismiss={h.dismiss}
+							onClear={vh.clear}
+						/>
+					</section>
+				);
+			}
+
 			return (
 				<section
 					key={pos}
@@ -695,77 +953,39 @@ export function Toaster({
 					aria-live="polite"
 					style={getViewportStyle(pos)}
 				>
-					<Kinetic
-						key={`viewport-${pos}`}
-						id={selected.id}
-						state={selected.state}
-						title={selected.title}
-						description={selected.description}
-						position={pill}
-						expand={expand}
-						icon={selected.icon}
-						fill={selected.fill}
-						styles={selected.styles}
-						button={selected.button}
-						roundness={selected.roundness}
-						exiting={selected.exiting}
-						autoExpandDelayMs={selected.autoExpandDelayMs}
-						autoCollapseDelayMs={selected.autoCollapseDelayMs}
-						refreshKey={selected.instanceId}
-						canExpand={activeId === undefined || activeId === selected.id}
-						closeButton={closeButton}
-						navIndex={showNav ? selIdx : undefined}
-						navTotal={showNav ? live.length : undefined}
-						onNavigate={(dir) => navigate(pos, dir)}
-						onMouseEnter={h.enter}
-						onMouseLeave={h.leave}
-						onDismiss={h.dismiss}
-						onClear={() => dismissPosition(pos)}
-					/>
+					{items.map((item) => {
+						const h = getHandlers(item, toastHoverKey(pos, item.id));
+						return (
+							<Kinetic
+								key={item.id}
+								id={item.id}
+								state={item.state}
+								title={item.title}
+								description={item.description}
+								position={pill}
+								expand={expand}
+								icon={item.icon}
+								fill={item.fill}
+								styles={item.styles}
+								button={item.button}
+								roundness={item.roundness}
+								exiting={item.exiting}
+								reducedMotion={prefersReducedMotion}
+								autoExpandDelayMs={item.autoExpandDelayMs}
+								autoCollapseDelayMs={item.autoCollapseDelayMs}
+								refreshKey={item.instanceId}
+								canExpand={activeId === undefined || activeId === item.id}
+								closeButton={closeButton}
+								onMouseEnter={h.enter}
+								onMouseLeave={h.leave}
+								onDismiss={h.dismiss}
+							/>
+						);
+					})}
 				</section>
 			);
-		}
-
-		return (
-			<section
-				key={pos}
-				data-kinetic-viewport
-				data-position={pos}
-				data-theme={theme ? resolvedTheme : undefined}
-				aria-live="polite"
-				style={getViewportStyle(pos)}
-			>
-				{items.map((item) => {
-					const h = getHandlers(item, toastHoverKey(pos, item.id));
-					return (
-						<Kinetic
-							key={item.id}
-							id={item.id}
-							state={item.state}
-							title={item.title}
-							description={item.description}
-							position={pill}
-							expand={expand}
-							icon={item.icon}
-							fill={item.fill}
-							styles={item.styles}
-							button={item.button}
-							roundness={item.roundness}
-							exiting={item.exiting}
-							autoExpandDelayMs={item.autoExpandDelayMs}
-							autoCollapseDelayMs={item.autoCollapseDelayMs}
-							refreshKey={item.instanceId}
-							canExpand={activeId === undefined || activeId === item.id}
-							closeButton={closeButton}
-							onMouseEnter={h.enter}
-							onMouseLeave={h.leave}
-							onDismiss={h.dismiss}
-						/>
-					);
-				})}
-			</section>
-		);
-	});
+		},
+	);
 
 	return (
 		<>

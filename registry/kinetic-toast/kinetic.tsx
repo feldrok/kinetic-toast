@@ -8,6 +8,7 @@ import {
 	type TransitionEventHandler,
 	useCallback,
 	useEffect,
+	useId,
 	useLayoutEffect,
 	useMemo,
 	useRef,
@@ -36,6 +37,11 @@ import {
 } from "./icons";
 import type { KineticButton, KineticState, KineticStyles } from "./types";
 
+const BODY_CLOSE_SPRING = { ...SPRING, bounce: 0 };
+const INSTANT_TRANSITION = { duration: 0 };
+const SWIPE_DISMISS = 30;
+const SWIPE_MAX = 20;
+
 type State = KineticState;
 
 interface View {
@@ -62,6 +68,7 @@ interface KineticProps {
 	button?: KineticButton;
 	roundness?: number;
 	exiting?: boolean;
+	reducedMotion?: boolean;
 	autoExpandDelayMs?: number;
 	autoCollapseDelayMs?: number;
 	canExpand?: boolean;
@@ -141,6 +148,7 @@ export const Kinetic = memo(function Kinetic({
 	button,
 	roundness,
 	exiting = false,
+	reducedMotion = false,
 	autoExpandDelayMs,
 	autoCollapseDelayMs,
 	canExpand,
@@ -178,7 +186,11 @@ export const Kinetic = memo(function Kinetic({
 	const open = hasDesc && isExpanded && !isLoading && !exiting && allowExpand;
 
 	const headerKey = `${view.state}-${view.title}`;
-	const filterId = `kinetic-gooey-${id}`;
+	const rawInstanceUid = useId();
+	const filterId = useMemo(
+		() => `kinetic-gooey-${rawInstanceUid.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+		[rawInstanceUid],
+	);
 	const resolvedRoundness = Math.max(0, roundness ?? DEFAULT_ROUNDNESS);
 	const blur = resolvedRoundness * BLUR_RATIO;
 
@@ -193,7 +205,22 @@ export const Kinetic = memo(function Kinetic({
 	const [headerLayer, setHeaderLayer] = useState<{
 		current: { key: string; view: View };
 		prev: { key: string; view: View } | null;
-	}>({ current: { key: headerKey, view }, prev: null });
+	}>(() => ({ current: { key: headerKey, view }, prev: null }));
+
+	let headerLayerChanged = false;
+	if (headerLayer.current.key !== headerKey) {
+		headerLayerChanged = true;
+		setHeaderLayer({
+			prev: headerLayer.current,
+			current: { key: headerKey, view },
+		});
+	} else if (headerLayer.current.view !== view) {
+		headerLayerChanged = true;
+		setHeaderLayer({
+			prev: headerLayer.prev,
+			current: { key: headerKey, view },
+		});
+	}
 
 	/* ------------------------------ Measurements ------------------------------ */
 
@@ -204,6 +231,9 @@ export const Kinetic = memo(function Kinetic({
 	const pillRoRef = useRef<ResizeObserver | null>(null);
 	const pillRafRef = useRef(0);
 	const pillObservedRef = useRef<Element | null>(null);
+	const contentRoRef = useRef<ResizeObserver | null>(null);
+	const contentRafRef = useRef(0);
+	const contentObservedRef = useRef<Element | null>(null);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: headerLayer.current.key is used to force a re-render
 	useLayoutEffect(() => {
@@ -252,12 +282,23 @@ export const Kinetic = memo(function Kinetic({
 		return () => {
 			cancelAnimationFrame(pillRafRef.current);
 			pillRoRef.current?.disconnect();
+			pillRoRef.current = null;
+			pillObservedRef.current = null;
+			cancelAnimationFrame(contentRafRef.current);
+			contentRoRef.current?.disconnect();
+			contentRoRef.current = null;
+			contentObservedRef.current = null;
 		};
 	}, []);
 
+	// biome-ignore lint/correctness/useExhaustiveDependencies: re-measure height synchronously when description or button swaps
 	useLayoutEffect(() => {
 		if (!hasDesc) {
-			setContentHeight(0);
+			if (contentObservedRef.current && contentRoRef.current) {
+				contentRoRef.current.unobserve(contentObservedRef.current);
+				contentObservedRef.current = null;
+			}
+			setContentHeight((prev) => (prev === 0 ? prev : 0));
 			return;
 		}
 		const el = contentRef.current;
@@ -267,35 +308,32 @@ export const Kinetic = memo(function Kinetic({
 			setContentHeight((prev) => (prev === h ? prev : h));
 		};
 		measure();
-		let rafId = 0;
-		const ro = new ResizeObserver(() => {
-			cancelAnimationFrame(rafId);
-			rafId = requestAnimationFrame(measure);
-		});
-		ro.observe(el);
-		return () => {
-			cancelAnimationFrame(rafId);
-			ro.disconnect();
-		};
-	}, [hasDesc]);
+
+		if (!contentRoRef.current) {
+			contentRoRef.current = new ResizeObserver(() => {
+				cancelAnimationFrame(contentRafRef.current);
+				contentRafRef.current = requestAnimationFrame(() => {
+					const node = contentRef.current;
+					if (!node) return;
+					const h = node.scrollHeight;
+					setContentHeight((prev) => (prev === h ? prev : h));
+				});
+			});
+		}
+
+		if (contentObservedRef.current !== el) {
+			if (contentObservedRef.current) {
+				contentRoRef.current.unobserve(contentObservedRef.current);
+			}
+			contentRoRef.current.observe(el);
+			contentObservedRef.current = el;
+		}
+	}, [hasDesc, applied, view.description, view.button]);
 
 	useEffect(() => {
 		const raf = requestAnimationFrame(() => setReady(true));
 		return () => cancelAnimationFrame(raf);
 	}, []);
-
-	useLayoutEffect(() => {
-		setHeaderLayer((state) => {
-			if (state.current.key === headerKey) {
-				if (state.current.view === view) return state;
-				return { ...state, current: { key: headerKey, view } };
-			}
-			return {
-				prev: state.current,
-				current: { key: headerKey, view },
-			};
-		});
-	}, [headerKey, view]);
 
 	useEffect(() => {
 		if (!headerLayer.prev) return;
@@ -304,7 +342,9 @@ export const Kinetic = memo(function Kinetic({
 		}
 		headerExitRef.current = window.setTimeout(() => {
 			headerExitRef.current = null;
-			setHeaderLayer((state) => ({ ...state, prev: null }));
+			setHeaderLayer((state) =>
+				state.prev === null ? state : { ...state, prev: null },
+			);
 		}, HEADER_EXIT_MS);
 		return () => {
 			if (headerExitRef.current) {
@@ -498,15 +538,14 @@ export const Kinetic = memo(function Kinetic({
 		[open, expandedContent],
 	);
 
-	const bodyTransition = useMemo(
-		() => (open ? SPRING : { ...SPRING, bounce: 0 }),
-		[open],
-	);
+	const bodyTransition = reducedMotion
+		? INSTANT_TRANSITION
+		: open
+			? SPRING
+			: BODY_CLOSE_SPRING;
 
-	const pillTransition = useMemo(
-		() => (ready ? SPRING : { duration: 0 }),
-		[ready],
-	);
+	const pillTransition =
+		reducedMotion || !ready ? INSTANT_TRANSITION : SPRING;
 
 	const viewBox = `0 0 ${WIDTH} ${svgHeight}`;
 
@@ -606,8 +645,6 @@ export const Kinetic = memo(function Kinetic({
 
 	/* -------------------------------- Swipe ----------------------------------- */
 
-	const SWIPE_DISMISS = 30;
-	const SWIPE_MAX = 20;
 	const rootRef = useRef<HTMLDivElement>(null);
 	const pointerStartRef = useRef<number | null>(null);
 	const pointerIdRef = useRef<number | null>(null);
@@ -628,6 +665,7 @@ export const Kinetic = memo(function Kinetic({
 		pointerIdRef.current = null;
 		swipeDismissRef.current = undefined;
 		if (!el || !h) return;
+		el.removeAttribute("data-swiping");
 		el.style.transform = "";
 		el.removeEventListener("pointermove", h.onMove);
 		el.removeEventListener("pointerup", h.onUp);
@@ -643,9 +681,11 @@ export const Kinetic = memo(function Kinetic({
 				const start = pointerStartRef.current;
 				if (!el || e.pointerId !== pointerIdRef.current || start === null) return;
 				const dy = e.clientY - start;
+				if (dy === 0) return;
+				el.setAttribute("data-swiping", "true");
 				const sign = dy > 0 ? 1 : -1;
 				const clamped = Math.min(Math.abs(dy), SWIPE_MAX) * sign;
-				el.style.transform = `translateY(${clamped}px)`;
+				el.style.transform = `translate3d(0, ${clamped}px, 0)`;
 			},
 			onUp: (e: PointerEvent) => {
 				const start = pointerStartRef.current;
@@ -712,6 +752,8 @@ export const Kinetic = memo(function Kinetic({
 	);
 
 	/* --------------------------------- Render --------------------------------- */
+
+	if (headerLayerChanged) return null;
 
 	return (
 		<div
