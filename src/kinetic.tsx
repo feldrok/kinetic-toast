@@ -191,16 +191,18 @@ export const Kinetic = memo(function Kinetic({
 	const [view, setView] = useState<View>(next);
 	const [applied, setApplied] = useState(refreshKey);
 	const [isExpanded, setIsExpanded] = useState(false);
-	const [isHovered, setIsHovered] = useState(false);
+	const [isPointerHovered, setIsPointerHovered] = useState(false);
+	const [isFocused, setIsFocused] = useState(false);
+	const isHovered = isPointerHovered || isFocused;
 	const [ready, setReady] = useState(false);
 	const [pillWidth, setPillWidth] = useState(0);
 	const [contentHeight, setContentHeight] = useState(0);
 	const hasDesc = Boolean(view.description) || Boolean(view.button);
 	const isLoading = view.state === "loading";
-	const open = hasDesc && isExpanded && !isLoading;
 	const allowExpand = isLoading
 		? false
 		: (canExpand ?? (!interruptKey || interruptKey === id));
+	const open = hasDesc && isExpanded && !isLoading && !exiting && allowExpand;
 
 	const headerKey = `${view.state}-${view.title}`;
 	const filterId = `kinetic-gooey-${id}`;
@@ -214,6 +216,7 @@ export const Kinetic = memo(function Kinetic({
 	const headerExitRef = useRef<number | null>(null);
 	const autoExpandRef = useRef<number | null>(null);
 	const autoCollapseRef = useRef<number | null>(null);
+	const pointerHoveredRef = useRef(false);
 	const lastRefreshKeyRef = useRef(refreshKey);
 	const [headerLayer, setHeaderLayer] = useState<{
 		current: { key: string; view: View };
@@ -364,22 +367,43 @@ export const Kinetic = memo(function Kinetic({
 
 	/* ----------------------------- Auto expand/collapse ----------------------- */
 
+	const clearAutopilotTimers = useCallback(() => {
+		if (autoExpandRef.current) {
+			clearTimeout(autoExpandRef.current);
+			autoExpandRef.current = null;
+		}
+		if (autoCollapseRef.current) {
+			clearTimeout(autoCollapseRef.current);
+			autoCollapseRef.current = null;
+		}
+	}, []);
+
 	// biome-ignore lint/correctness/useExhaustiveDependencies: applied is used to force a re-render
 	useEffect(() => {
-		if (!hasDesc) return;
+		clearAutopilotTimers();
 
-		if (autoExpandRef.current) clearTimeout(autoExpandRef.current);
-		if (autoCollapseRef.current) clearTimeout(autoCollapseRef.current);
-
-		if (exiting || !allowExpand) {
+		if (!hasDesc || exiting || !allowExpand) {
 			setIsExpanded(false);
 			return;
 		}
 
-		if (autoExpandDelayMs == null && autoCollapseDelayMs == null) return;
+		if (pointerHoveredRef.current) {
+			setIsExpanded(true);
+			return;
+		}
+
+		if (autoExpandDelayMs == null && autoCollapseDelayMs == null) {
+			setIsExpanded(false);
+			return;
+		}
 
 		const expandDelay = autoExpandDelayMs ?? 0;
 		const collapseDelay = autoCollapseDelayMs ?? 0;
+
+		if (autoCollapseDelayMs != null && expandDelay >= collapseDelay) {
+			setIsExpanded(false);
+			return;
+		}
 
 		if (expandDelay > 0) {
 			autoExpandRef.current = window.setTimeout(
@@ -391,16 +415,14 @@ export const Kinetic = memo(function Kinetic({
 		}
 
 		if (collapseDelay > 0) {
-			autoCollapseRef.current = window.setTimeout(
-				() => setIsExpanded(false),
-				collapseDelay,
-			);
+			autoCollapseRef.current = window.setTimeout(() => {
+				if (!pointerHoveredRef.current) {
+					setIsExpanded(false);
+				}
+			}, collapseDelay);
 		}
 
-		return () => {
-			if (autoExpandRef.current) clearTimeout(autoExpandRef.current);
-			if (autoCollapseRef.current) clearTimeout(autoCollapseRef.current);
-		};
+		return clearAutopilotTimers;
 	}, [
 		autoCollapseDelayMs,
 		autoExpandDelayMs,
@@ -408,6 +430,7 @@ export const Kinetic = memo(function Kinetic({
 		allowExpand,
 		exiting,
 		applied,
+		clearAutopilotTimers,
 	]);
 
 	/* ------------------------------ Derived values ---------------------------- */
@@ -513,24 +536,41 @@ export const Kinetic = memo(function Kinetic({
 
 	const handleEnter: MouseEventHandler<HTMLDivElement> = useCallback(
 		(e) => {
-			setIsHovered(true);
+			pointerHoveredRef.current = true;
+			clearAutopilotTimers();
+			setIsPointerHovered(true);
 			onMouseEnter?.(e);
-			if (hasDesc) setIsExpanded(true);
+			if (hasDesc && !exiting && allowExpand) setIsExpanded(true);
 		},
-		[hasDesc, onMouseEnter],
+		[allowExpand, clearAutopilotTimers, exiting, hasDesc, onMouseEnter],
 	);
+
+	const syncFocusedWithin = useCallback(() => {
+		const el = rootRef.current;
+		if (
+			el &&
+			typeof document !== "undefined" &&
+			"activeElement" in document &&
+			(!document.activeElement || !el.contains(document.activeElement))
+		) {
+			setIsFocused(false);
+		}
+	}, []);
 
 	const handleLeave: MouseEventHandler<HTMLDivElement> = useCallback(
 		(e) => {
-			setIsHovered(false);
+			pointerHoveredRef.current = false;
+			clearAutopilotTimers();
+			setIsPointerHovered(false);
+			syncFocusedWithin();
 			onMouseLeave?.(e);
 			setIsExpanded(false);
 		},
-		[onMouseLeave],
+		[clearAutopilotTimers, onMouseLeave, syncFocusedWithin],
 	);
 
 	const handleFocus: FocusEventHandler<HTMLDivElement> = useCallback(() => {
-		setIsHovered(true);
+		setIsFocused(true);
 	}, []);
 
 	const handleBlur: FocusEventHandler<HTMLDivElement> = useCallback((e) => {
@@ -543,7 +583,7 @@ export const Kinetic = memo(function Kinetic({
 		) {
 			return;
 		}
-		setIsHovered(false);
+		setIsFocused(false);
 	}, []);
 
 	/* -------------------------------- Swipe ----------------------------------- */
@@ -552,51 +592,95 @@ export const Kinetic = memo(function Kinetic({
 	const SWIPE_MAX = 20;
 	const rootRef = useRef<HTMLDivElement>(null);
 	const pointerStartRef = useRef<number | null>(null);
-	const onDismissRef = useRef(onDismiss);
-	onDismissRef.current = onDismiss;
+	const pointerIdRef = useRef<number | null>(null);
+	const swipeDismissRef = useRef<(() => void) | undefined>(undefined);
 
 	const swipeHandlersRef = useRef<{
 		onMove: (e: PointerEvent) => void;
 		onUp: (e: PointerEvent) => void;
-		onCancel: () => void;
+		onCancel: (e?: PointerEvent) => void;
 	} | null>(null);
 
 	const cleanupSwipe = useCallback(() => {
 		const el = rootRef.current;
 		const h = swipeHandlersRef.current;
+		const pointerId = pointerIdRef.current;
+		if (pointerId === null && pointerStartRef.current === null) return;
 		pointerStartRef.current = null;
+		pointerIdRef.current = null;
+		swipeDismissRef.current = undefined;
 		if (!el || !h) return;
 		el.style.transform = "";
 		el.removeEventListener("pointermove", h.onMove);
 		el.removeEventListener("pointerup", h.onUp);
 		el.removeEventListener("pointercancel", h.onCancel);
 		el.removeEventListener("lostpointercapture", h.onCancel);
+		if (pointerId !== null && el.hasPointerCapture?.(pointerId)) {
+			el.releasePointerCapture(pointerId);
+		}
 	}, []);
 
 	if (!swipeHandlersRef.current) {
 		const handlers = {
 			onMove: (e: PointerEvent) => {
 				const el = rootRef.current;
-				if (pointerStartRef.current === null || !el) return;
+				if (
+					pointerStartRef.current === null ||
+					!el ||
+					(pointerIdRef.current !== null && e.pointerId !== pointerIdRef.current)
+				) {
+					return;
+				}
 				const dy = e.clientY - pointerStartRef.current;
 				const sign = dy > 0 ? 1 : -1;
 				const clamped = Math.min(Math.abs(dy), SWIPE_MAX) * sign;
 				el.style.transform = `translateY(${clamped}px)`;
 			},
 			onUp: (e: PointerEvent) => {
-				if (pointerStartRef.current === null) return;
+				if (
+					pointerStartRef.current === null ||
+					(pointerIdRef.current !== null && e.pointerId !== pointerIdRef.current)
+				) {
+					return;
+				}
 				const dy = e.clientY - pointerStartRef.current;
+				const dismissTarget = swipeDismissRef.current;
 				cleanupSwipe();
 				if (Math.abs(dy) > SWIPE_DISMISS) {
-					onDismissRef.current?.();
+					dismissTarget?.();
 				}
 			},
-			onCancel: () => cleanupSwipe(),
+			onCancel: (e?: PointerEvent) => {
+				if (
+					e &&
+					pointerIdRef.current !== null &&
+					e.pointerId !== pointerIdRef.current
+				) {
+					return;
+				}
+				cleanupSwipe();
+			},
 		};
 		swipeHandlersRef.current = handlers;
 	}
 
-	useEffect(() => cleanupSwipe, [cleanupSwipe]);
+	// Clear stale focus state if a focused child button or nav control unmounts.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: button and nav controls can unmount while focused
+	useEffect(() => {
+		if (isFocused) syncFocusedWithin();
+	}, [
+		applied,
+		view.button,
+		showRightCluster,
+		showNav,
+		showInlineClose,
+		isFocused,
+		syncFocusedWithin,
+	]);
+
+	// Cancel any active swipe if the displayed toast changes or starts exiting.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: id, refreshKey, and exiting must cancel active swipes
+	useLayoutEffect(() => cleanupSwipe, [id, refreshKey, exiting, cleanupSwipe]);
 
 	const handleButtonClick = useCallback(
 		(e: React.MouseEvent<HTMLButtonElement>) => {
@@ -609,12 +693,14 @@ export const Kinetic = memo(function Kinetic({
 
 	const handlePointerDown = useCallback(
 		(e: React.PointerEvent<HTMLDivElement>) => {
-			if (exiting || !onDismiss) return;
+			if (exiting || !onDismiss || pointerStartRef.current !== null) return;
 			const target = e.target as HTMLElement;
 			if (target.closest("[data-kinetic-button]")) return;
 			if (target.closest("[data-kinetic-close]")) return;
 			if (target.closest("[data-kinetic-nav]")) return;
 			pointerStartRef.current = e.clientY;
+			pointerIdRef.current = e.pointerId;
+			swipeDismissRef.current = onDismiss;
 			e.currentTarget.setPointerCapture(e.pointerId);
 			const el = rootRef.current;
 			const h = swipeHandlersRef.current;
