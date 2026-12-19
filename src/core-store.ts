@@ -10,10 +10,16 @@ export function createKineticStore<TSnapshot>(
 	initialSnapshot: readonly TSnapshot[] = [],
 ): KineticStore<TSnapshot> {
 	let snapshot = [...initialSnapshot];
+	let version = 0;
 	const listeners = new Set<KineticStoreListener>();
 
 	const emit = () => {
-		for (const listener of listeners) listener();
+		const emitVersion = version;
+		for (const listener of [...listeners]) {
+			if (version !== emitVersion) return;
+			if (!listeners.has(listener)) continue;
+			listener();
+		}
 	};
 
 	return {
@@ -26,6 +32,7 @@ export function createKineticStore<TSnapshot>(
 			const next = updater(snapshot);
 			if (Object.is(snapshot, next)) return;
 			snapshot = [...next];
+			version++;
 			emit();
 		},
 	};
