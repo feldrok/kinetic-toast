@@ -127,6 +127,14 @@
 		height var(--kinetic-duration) var(--kinetic-spring-easing);
 }
 
+[data-kinetic-toast][data-ready="true"][data-swiping="true"] {
+	transition:
+		opacity calc(var(--kinetic-duration) * 0.66) var(--kinetic-spring-easing),
+		margin-bottom calc(var(--kinetic-duration) * 0.66) var(--kinetic-spring-easing),
+		margin-top calc(var(--kinetic-duration) * 0.66) var(--kinetic-spring-easing),
+		height var(--kinetic-duration) var(--kinetic-spring-easing);
+}
+
 /* Entry animation direction */
 [data-kinetic-viewport][data-position^="top"]
 	[data-kinetic-toast]:not([data-ready="true"]) {
@@ -196,15 +204,15 @@
 	padding: 0.5rem;
 	height: var(--kinetic-height);
 	overflow: hidden;
-	left: var(--_px, 0px);
-	transform: var(--_ht);
+	left: 0;
+	transform: translate3d(var(--_px, 0px), 0, 0)
+		var(--_ht, translateY(0px) scale(1));
 	width: var(--_pw);
 }
 
 [data-kinetic-toast][data-ready="true"] [data-kinetic-header] {
 	transition:
 		transform var(--kinetic-duration) var(--kinetic-spring-easing),
-		left var(--kinetic-duration) var(--kinetic-spring-easing),
 		width var(--kinetic-duration) var(--kinetic-spring-easing);
 }
 
@@ -230,7 +238,6 @@
 	gap: 0.5rem;
 	white-space: nowrap;
 	opacity: 1;
-	filter: blur(0px);
 	transform: translateZ(0);
 }
 
@@ -238,7 +245,7 @@
 	position: relative;
 	z-index: 1;
 	animation: kinetic-header-enter var(--kinetic-duration) var(--kinetic-spring-easing)
-		both;
+		backwards;
 }
 
 [data-kinetic-header-inner][data-layer="current"]:not(:only-child),
@@ -556,7 +563,7 @@
 @media (prefers-reduced-motion: no-preference) {
 	[data-kinetic-toast][data-ready="true"]:hover,
 	[data-kinetic-toast][data-ready="true"][data-exiting="true"] {
-		will-change: transform, opacity, height;
+		will-change: transform, opacity;
 	}
 }
 
@@ -565,9 +572,11 @@
 	[data-kinetic-viewport] *,
 	[data-kinetic-viewport] *::before,
 	[data-kinetic-viewport] *::after {
-		animation-duration: 0.01ms;
-		animation-iteration-count: 1;
-		transition-duration: 0.01ms;
+		animation-delay: 0ms !important;
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-delay: 0ms !important;
+		transition-duration: 0.01ms !important;
 	}
 }
 

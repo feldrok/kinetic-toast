@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { act, createElement } from "react";
+import { act, createElement, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Kinetic } from "../src/kinetic";
 import type * as ToastModule from "../src/toast";
@@ -771,4 +771,157 @@ test("unmounting the Previous nav button while keyboard-focused clears stale foc
 
 	act(() => kinetic.dismiss("a"));
 	expect(toast.attributes.get("data-hovered")).toBe("false");
+});
+
+test("close-all batches dismissPosition into one exit timer and preserves same-id replacements", () => {
+	for (let i = 0; i < 6; i++) {
+		kinetic.show({ id: `batch-${i}`, title: `Toast ${i}`, duration: null, maxAge: null });
+	}
+	mount({ navigation: true, closeButton: true });
+
+	const timersBefore = nextTimer;
+	dispatch(body.find("data-kinetic-close")!, "click");
+	expect(nextTimer - timersBefore).toBe(1);
+	expect(snapshot().every((t) => t.exiting === true)).toBe(true);
+
+	// Re-create one toast with the same id before exit finishes.
+	act(() => {
+		kinetic.show({ id: "batch-0", title: "Fresh", duration: null, maxAge: null });
+	});
+	advance(600);
+	expect(snapshot().map((t) => ({ id: t.id, title: t.title, exiting: t.exiting }))).toEqual([
+		{ id: "batch-0", title: "Fresh", exiting: undefined },
+	]);
+});
+
+test("navigation clicks keep SVG filter id stable and do not rebuild maxAge timers", () => {
+	for (let i = 0; i < 5; i++) {
+		kinetic.show({ id: `nav-${i}`, title: `Nav ${i}`, duration: null, maxAge: 10000 });
+	}
+	mount({ navigation: true, closeButton: true });
+
+	const toast = body.find("data-kinetic-toast")!;
+	const initialFilterId = body.find("id")?.attributes.get("id");
+	expect(initialFilterId).toMatch(/^kinetic-gooey-/);
+
+	dispatch(toast, "mouseover");
+	const timersBeforeNav = nextTimer;
+	dispatch(body.find("aria-label", "Previous notification")!, "click");
+	dispatch(body.find("aria-label", "Previous notification")!, "click");
+	dispatch(body.find("aria-label", "Next notification")!, "click");
+
+	expect(body.find("id")?.attributes.get("id")).toBe(initialFilterId);
+	// Only the 3 header crossfade exit timers should be created, not 3 * 5 maxAge rebuilds.
+	expect(nextTimer - timersBeforeNav).toBe(3);
+});
+
+test("no-op kinetic.clear does not recreate timers or emit redundant updates", () => {
+	kinetic.show({ id: "keep", position: "top-right", duration: null, maxAge: 10000 });
+	mount();
+
+	const timersBefore = nextTimer;
+	act(() => {
+		kinetic.clear("bottom-left");
+	});
+	expect(nextTimer).toBe(timersBefore);
+	expect(snapshot().map((t) => t.id)).toEqual(["keep"]);
+
+	act(() => {
+		kinetic.clear();
+	});
+	const timersAfterClear = nextTimer;
+	act(() => {
+		kinetic.clear();
+	});
+	expect(nextTimer).toBe(timersAfterClear);
+});
+
+test("swipe drag toggles data-swiping on pointermove and clears on release", () => {
+	kinetic.show({ id: "swipe-a", title: "A", duration: null });
+	mount();
+
+	const toast = body.find("data-kinetic-toast")!;
+	const down = Object.assign(new Event("pointerdown", { bubbles: true, cancelable: true }), {
+		pointerId: 1,
+		clientY: 100,
+	});
+	Object.defineProperty(down, "target", { value: toast });
+	act(() => {
+		body.dispatchEvent(down);
+	});
+	expect(toast.attributes.has("data-swiping")).toBe(false);
+
+	const move = Object.assign(new Event("pointermove", { bubbles: true, cancelable: true }), {
+		pointerId: 1,
+		clientY: 112,
+	});
+	act(() => {
+		toast.dispatchEvent(move);
+	});
+	expect(toast.attributes.get("data-swiping")).toBe("true");
+
+	const up = Object.assign(new Event("pointerup", { bubbles: true, cancelable: true }), {
+		pointerId: 1,
+		clientY: 112,
+	});
+	act(() => {
+		toast.dispatchEvent(up);
+	});
+	expect(toast.attributes.has("data-swiping")).toBe(false);
+});
+
+test("StrictMode effect replay keeps pill and content ResizeObservers attached", () => {
+	const observed = new Set<HostNode>();
+	const origRO = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
+	Object.defineProperty(globalThis, "ResizeObserver", {
+		configurable: true,
+		value: class {
+			private local = new Set<HostNode>();
+			observe(el: unknown) {
+				const node = el as HostNode;
+				this.local.add(node);
+				observed.add(node);
+			}
+			unobserve(el: unknown) {
+				const node = el as HostNode;
+				this.local.delete(node);
+				observed.delete(node);
+			}
+			disconnect() {
+				for (const node of this.local) observed.delete(node);
+				this.local.clear();
+			}
+		},
+	});
+
+	try {
+		kinetic.show({ id: "strict-ro", title: "Strict", description: "Body", duration: null });
+		const root = createRoot(new HostNode("DIV") as unknown as HTMLElement);
+		roots.push(root);
+		act(() => {
+			root.render(
+				createElement(StrictMode, null, createElement(Toaster, { theme: "light", maxAge: null })),
+			);
+		});
+
+		const inner = body.find("data-kinetic-header-inner")!;
+		const desc = body.find("data-kinetic-description")!;
+		expect(observed.has(inner)).toBe(true);
+		expect(observed.has(desc)).toBe(true);
+	} finally {
+		if (origRO) Object.defineProperty(globalThis, "ResizeObserver", origRO);
+	}
+});
+
+test("explicit duration: undefined inherits Toaster default duration for both autopilot and dismissal", () => {
+	mount({ options: { duration: 1000 } });
+	act(() => {
+		kinetic.success({ id: "inherit-dur", title: "Saved", description: "Body", duration: undefined });
+	});
+	const item = snapshot().find((t) => t.id === "inherit-dur");
+	expect(item?.duration).toBe(1000);
+	expect(item?.autoCollapseDelayMs).toBe(1000);
+
+	advance(1000);
+	expect(snapshot().find((t) => t.id === "inherit-dur")?.exiting).toBe(true);
 });

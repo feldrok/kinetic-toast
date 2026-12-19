@@ -19,7 +19,12 @@ import {
 } from "./constants";
 import { createKineticStore } from "./core-store";
 import { Kinetic } from "./kinetic";
-import { getSystemThemeSnapshot, subscribeSystemTheme } from "./system-theme";
+import {
+	getReducedMotionSnapshot,
+	getSystemThemeSnapshot,
+	subscribeReducedMotion,
+	subscribeSystemTheme,
+} from "./system-theme";
 import type { KineticOptions, KineticPosition, KineticState } from "./types";
 
 const pillAlign = (pos: KineticPosition) =>
@@ -85,6 +90,7 @@ interface KineticViewportModel {
 	items: KineticItem[];
 	live: KineticItem[];
 	selectedId?: string;
+	displayItem?: KineticItem;
 	showNav: boolean;
 	selectedIndex: number;
 }
@@ -130,22 +136,29 @@ const pruneSelectedIds = (
 	liveToasts: readonly KineticItem[],
 	fallbackPosition: KineticPosition,
 ): Partial<Record<KineticPosition, string>> => {
-	let changed = false;
-	const next: Partial<Record<KineticPosition, string>> = { ...prev };
-	for (const pos of Object.keys(next) as KineticPosition[]) {
-		const id = next[pos];
-		const stillLiveAtPos =
-			id !== undefined &&
-			liveToasts.some(
-				(toast) =>
-					toast.id === id && (toast.position ?? fallbackPosition) === pos,
-			);
+	const positions = Object.keys(prev) as KineticPosition[];
+	if (positions.length === 0) return prev;
+
+	let next: Partial<Record<KineticPosition, string>> | undefined;
+	for (let i = 0; i < positions.length; i++) {
+		const pos = positions[i];
+		const id = prev[pos];
+		let stillLiveAtPos = false;
+		if (id !== undefined) {
+			for (let j = 0; j < liveToasts.length; j++) {
+				const toast = liveToasts[j];
+				if (toast.id === id && (toast.position ?? fallbackPosition) === pos) {
+					stillLiveAtPos = true;
+					break;
+				}
+			}
+		}
 		if (!stillLiveAtPos) {
+			if (!next) next = { ...prev };
 			delete next[pos];
-			changed = true;
 		}
 	}
-	return changed ? next : prev;
+	return next ?? prev;
 };
 
 const deriveViewportModels = ({
@@ -158,14 +171,37 @@ const deriveViewportModels = ({
 	fallbackPosition: KineticPosition;
 	selectedIds: Partial<Record<KineticPosition, string>>;
 	navigation: boolean;
-}): KineticViewportModel[] => {
+}): {
+	models: KineticViewportModel[];
+	selectedByPos: Map<KineticPosition, string>;
+} => {
 	const grouped = groupToastsByPosition(toasts, fallbackPosition);
 	const models: KineticViewportModel[] = [];
+	const selectedByPos = new Map<KineticPosition, string>();
 
 	for (const [pos, items] of grouped) {
-		const live = items.filter((toast) => !toast.exiting);
+		const live: KineticItem[] = [];
+		for (let i = 0; i < items.length; i++) {
+			if (!items[i].exiting) live.push(items[i]);
+		}
 		const selectedId = getSelectedToastId(items, live, selectedIds[pos]);
-		const displayItem = items.find((toast) => toast.id === selectedId);
+		let displayItem: KineticItem | undefined;
+		let selectedIndex = -1;
+		if (selectedId !== undefined) {
+			selectedByPos.set(pos, selectedId);
+			for (let i = 0; i < items.length; i++) {
+				if (items[i].id === selectedId) {
+					displayItem = items[i];
+					break;
+				}
+			}
+			for (let i = 0; i < live.length; i++) {
+				if (live[i].id === selectedId) {
+					selectedIndex = i;
+					break;
+				}
+			}
+		}
 		const showNav = navigation && live.length > 1 && !displayItem?.exiting;
 
 		models.push({
@@ -175,12 +211,13 @@ const deriveViewportModels = ({
 			items,
 			live,
 			selectedId,
+			displayItem,
 			showNav,
-			selectedIndex: live.findIndex((toast) => toast.id === selectedId),
+			selectedIndex,
 		});
 	}
 
-	return models;
+	return { models, selectedByPos };
 };
 
 /* ------------------------------ Global State ------------------------------ */
@@ -205,21 +242,48 @@ const syncToasterDefaults = () => {
 
 const hoverToastKey = (pos: KineticPosition, id: string) => `${pos}:${id}`;
 
+let idPrefix: string | undefined;
 let idCounter = 0;
-const generateId = () =>
-	`${++idCounter}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const generateId = () => {
+	idPrefix ??= `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-`;
+	return `${idPrefix}${++idCounter}`;
+};
 
-const timeoutKey = (t: KineticItem) => `${t.id}:${t.instanceId}`;
+let instanceCounter = 0;
+const nextInstanceId = () => `${++instanceCounter}`;
 
 /* ------------------------------- Toast API -------------------------------- */
 
 const dismissPosition = (pos: KineticPosition) => {
-	const live = store.getSnapshot().filter(
-		(t) => (t.position ?? defaultPosition) === pos && !t.exiting,
-	);
-	for (const item of live) {
-		dismissToast(item.id, item.instanceId);
-	}
+	const targets = new Map<string, string>();
+	store.update((prev) => {
+		let changed = false;
+		const next = prev.map((t) => {
+			if ((t.position ?? defaultPosition) === pos && !t.exiting) {
+				targets.set(t.id, t.instanceId);
+				changed = true;
+				return { ...t, exiting: true };
+			}
+			return t;
+		});
+		return changed ? next : prev;
+	});
+
+	if (targets.size === 0) return;
+
+	setTimeout(() => {
+		store.update((prev) => {
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (targets.get(t.id) === t.instanceId) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		});
+	}, EXIT_DURATION);
 };
 
 const dismissToast = (id: string, instanceId?: string) => {
@@ -237,15 +301,19 @@ const dismissToast = (id: string, instanceId?: string) => {
 		),
 	);
 
-	setTimeout(
-		() =>
-			store.update((prev) =>
-				prev.filter(
-					(t) => !(t.id === id && t.instanceId === currentInstanceId),
-				),
-			),
-		EXIT_DURATION,
-	);
+	setTimeout(() => {
+		store.update((prev) => {
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (t.id === id && t.instanceId === currentInstanceId) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		});
+	}, EXIT_DURATION);
 };
 
 const resolveAutopilot = (
@@ -265,26 +333,48 @@ const resolveAutopilot = (
 	return { expandDelayMs, collapseDelayMs };
 };
 
-const mergeOptions = (options: InternalKineticOptions) => ({
-	...defaultOptions,
-	...options,
-	styles: { ...defaultOptions?.styles, ...options.styles },
-});
+const mergeStyles = (
+	base?: KineticOptions["styles"],
+	override?: KineticOptions["styles"],
+) => {
+	if (!base) return override;
+	if (!override) return base;
+	return { ...base, ...override };
+};
 
 const buildKineticItem = (
-	merged: InternalKineticOptions,
+	options: InternalKineticOptions,
+	state: KineticState | undefined,
 	id: string,
 	fallbackPosition?: KineticPosition,
 	promiseToken?: string,
 ): KineticItem => {
-	const duration = merged.duration ?? DEFAULT_TOAST_DURATION;
-	const auto = resolveAutopilot(merged, duration);
+	const resolvedDuration =
+		options.duration !== undefined
+			? options.duration
+			: defaultOptions?.duration;
+	const duration = resolvedDuration ?? DEFAULT_TOAST_DURATION;
+	const autopilot =
+		options.autopilot !== undefined
+			? options.autopilot
+			: defaultOptions?.autopilot;
+	const auto = resolveAutopilot({ autopilot }, duration);
+	const styles = mergeStyles(defaultOptions?.styles, options.styles);
 	return {
-		...merged,
+		...defaultOptions,
+		...options,
+		duration: resolvedDuration,
+		autopilot,
+		state,
+		styles,
 		id,
-		instanceId: generateId(),
+		instanceId: nextInstanceId(),
 		promiseToken,
-		position: merged.position ?? fallbackPosition ?? defaultPosition,
+		position:
+			options.position ??
+			defaultOptions?.position ??
+			fallbackPosition ??
+			defaultPosition,
 		autoExpandDelayMs: auto.expandDelayMs,
 		autoCollapseDelayMs: auto.collapseDelayMs,
 		createdAt: Date.now(),
@@ -302,36 +392,70 @@ const resolveMaxAge = (
 
 const createToast = (
 	options: InternalKineticOptions,
+	state?: KineticState,
 	promiseToken?: string,
 ) => {
-	const live = store.getSnapshot().filter((t) => !t.exiting);
-	const merged = mergeOptions(options);
+	const resolvedId = options.id ?? defaultOptions?.id;
+	const hasExplicitId = resolvedId !== undefined;
+	const id = resolvedId ?? generateId();
 
-	const id = merged.id ?? generateId();
-	const prev = live.find((t) => t.id === id);
-	const resolvedState = merged.state ?? merged.type;
+	let prev: KineticItem | undefined;
+	if (hasExplicitId) {
+		const snap = store.getSnapshot();
+		for (let i = 0; i < snap.length; i++) {
+			const t = snap[i];
+			if (!t.exiting && t.id === id) {
+				prev = t;
+				break;
+			}
+		}
+	}
+	const resolvedState = state ?? options.state ?? options.type ?? defaultOptions?.type;
 	const nextPromiseToken =
 		promiseToken ??
 		(prev?.promiseToken && resolvedState === "loading"
 			? prev.promiseToken
 			: undefined);
-	const item = buildKineticItem(merged, id, prev?.position, nextPromiseToken);
+	const item = buildKineticItem(
+		options,
+		state ?? options.state,
+		id,
+		prev?.position,
+		nextPromiseToken,
+	);
 
-	if (prev) {
+	if (!hasExplicitId) {
+		store.update((p) => [...p, item]);
+	} else if (prev) {
 		store.update((p) => p.map((t) => (t.id === id ? item : t)));
 	} else {
-		store.update((p) => [...p.filter((t) => t.id !== id), item]);
+		store.update((p) => {
+			let hasSameId = false;
+			for (let i = 0; i < p.length; i++) {
+				if (p[i].id === id) {
+					hasSameId = true;
+					break;
+				}
+			}
+			return hasSameId
+				? [...p.filter((t) => t.id !== id), item]
+				: [...p, item];
+		});
 	}
 	return {
 		id,
 		instanceId: item.instanceId,
-		duration: merged.duration ?? DEFAULT_TOAST_DURATION,
+		duration:
+			options.duration !== undefined
+				? options.duration
+				: (defaultOptions?.duration ?? DEFAULT_TOAST_DURATION),
 	};
 };
 
 const updateToast = (
 	id: string,
 	options: InternalKineticOptions,
+	state: KineticState,
 	expectedPromiseToken?: string,
 ) => {
 	const existing = store.getSnapshot().find((t) =>
@@ -341,7 +465,7 @@ const updateToast = (
 	);
 	if (!existing || existing.exiting) return;
 
-	const item = buildKineticItem(mergeOptions(options), id, existing.position);
+	const item = buildKineticItem(options, state, id, existing.position);
 	store.update((prev) =>
 		prev.map((t) =>
 			t.id === id && t.instanceId === existing.instanceId ? item : t,
@@ -358,14 +482,12 @@ export interface KineticPromiseOptions<T = unknown> {
 }
 
 export const kinetic = {
-	show: (opts: KineticOptions) => createToast({ ...opts, state: opts.type }).id,
-	success: (opts: KineticOptions) =>
-		createToast({ ...opts, state: "success" }).id,
-	error: (opts: KineticOptions) => createToast({ ...opts, state: "error" }).id,
-	warning: (opts: KineticOptions) =>
-		createToast({ ...opts, state: "warning" }).id,
-	info: (opts: KineticOptions) => createToast({ ...opts, state: "info" }).id,
-	action: (opts: KineticOptions) => createToast({ ...opts, state: "action" }).id,
+	show: (opts: KineticOptions) => createToast(opts, opts.type).id,
+	success: (opts: KineticOptions) => createToast(opts, "success").id,
+	error: (opts: KineticOptions) => createToast(opts, "error").id,
+	warning: (opts: KineticOptions) => createToast(opts, "warning").id,
+	info: (opts: KineticOptions) => createToast(opts, "info").id,
+	action: (opts: KineticOptions) => createToast(opts, "action").id,
 
 	promise: <T,>(
 		promise: Promise<T> | (() => Promise<T>),
@@ -375,7 +497,6 @@ export const kinetic = {
 		const { id } = createToast(
 			{
 				...opts.loading,
-				state: "loading",
 				duration: null,
 				// Long-running promises must not be killed by the navigation
 				// history cap. Callers can still opt back in by passing
@@ -383,6 +504,7 @@ export const kinetic = {
 				maxAge: opts.loading.maxAge ?? null,
 				position: opts.position ?? opts.loading.position,
 			},
+			"loading",
 			promiseToken,
 		);
 
@@ -392,7 +514,7 @@ export const kinetic = {
 		} catch (err) {
 			const errorOpts =
 				typeof opts.error === "function" ? opts.error(err) : opts.error;
-			updateToast(id, { ...errorOpts, state: "error", id }, promiseToken);
+			updateToast(id, errorOpts, "error", promiseToken);
 			throw err;
 		}
 
@@ -400,18 +522,18 @@ export const kinetic = {
 			if (opts.action) {
 				const actionOpts =
 					typeof opts.action === "function" ? opts.action(data) : opts.action;
-				updateToast(id, { ...actionOpts, state: "action", id }, promiseToken);
+				updateToast(id, actionOpts, "action", promiseToken);
 			} else {
 				const successOpts =
 					typeof opts.success === "function"
 						? opts.success(data)
 						: opts.success;
-				updateToast(id, { ...successOpts, state: "success", id }, promiseToken);
+				updateToast(id, successOpts, "success", promiseToken);
 			}
 		}).catch((err) => {
 			const errorOpts =
 				typeof opts.error === "function" ? opts.error(err) : opts.error;
-			updateToast(id, { ...errorOpts, state: "error", id }, promiseToken);
+			updateToast(id, errorOpts, "error", promiseToken);
 		});
 
 		return p;
@@ -420,9 +542,19 @@ export const kinetic = {
 	dismiss: dismissToast,
 
 	clear: (position?: KineticPosition) =>
-		store.update((prev) =>
-			position ? prev.filter((t) => t.position !== position) : [],
-		),
+		store.update((prev) => {
+			if (prev.length === 0) return prev;
+			if (!position) return [];
+			let removed = false;
+			const next = prev.filter((t) => {
+				if (t.position === position) {
+					removed = true;
+					return false;
+				}
+				return true;
+			});
+			return removed ? next : prev;
+		}),
 };
 
 const viewportStyle = (
@@ -477,6 +609,11 @@ export function Toaster({
 	style,
 }: KineticToasterProps) {
 	const resolvedTheme = useResolvedTheme(theme);
+	const prefersReducedMotion = useSyncExternalStore(
+		subscribeReducedMotion,
+		getReducedMotionSnapshot,
+		() => false,
+	);
 	const toasts = useSyncExternalStore(
 		store.subscribe,
 		store.getSnapshot,
@@ -498,6 +635,7 @@ export function Toaster({
 	const selectedIdsRef = useRef(selectedIds);
 	selectedIdsRef.current = selectedIds;
 	const selectedByPosRef = useRef(new Map<KineticPosition, string>());
+	const prevMaxAgeRef = useRef(maxAge);
 	const defaultsEntryRef = useRef<ToasterDefaultsEntry>({ position, options });
 	const handlersCache = useRef(
 		new Map<
@@ -557,9 +695,10 @@ export function Toaster({
 	const schedule = useCallback((items: readonly KineticItem[]) => {
 		if (hoveredKeysRef.current.size > 0) return;
 
-		for (const item of items) {
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
 			if (item.exiting) continue;
-			const key = timeoutKey(item);
+			const key = item.instanceId;
 			if (timersRef.current.has(key)) continue;
 
 			if (item.duration === null) continue;
@@ -575,9 +714,10 @@ export function Toaster({
 
 	const scheduleMaxAge = useCallback(
 		(items: readonly KineticItem[]) => {
-			for (const item of items) {
+			for (let i = 0; i < items.length; i++) {
+				const item = items[i];
 				if (item.exiting) continue;
-				const key = timeoutKey(item);
+				const key = item.instanceId;
 				if (maxAgeTimersRef.current.has(key)) continue;
 
 				const max = resolveMaxAge(item, maxAge);
@@ -624,10 +764,37 @@ export function Toaster({
 	useEffect(() => {
 		listRef.current = toasts;
 
-		const toastKeys = new Set(toasts.map(timeoutKey));
-		const toastIds = new Set(toasts.map((t) => t.id));
+		const hasHoverLocks = hoveredKeysRef.current.size > 0;
+		const liveInstanceIds = new Set<string>();
+		const toastIds = new Set<string>();
+		const currentLive: KineticItem[] = [];
+		const liveIds = new Set<string>();
+		const liveToastKeys = hasHoverLocks ? new Map<string, string>() : null;
+		const mountedToastKeys = hasHoverLocks ? new Set<string>() : null;
+		const mountedPositions = hasHoverLocks ? new Set<KineticPosition>() : null;
+
+		for (let i = 0; i < toasts.length; i++) {
+			const toast = toasts[i];
+			const pos = toast.position ?? position;
+			toastIds.add(toast.id);
+			if (mountedToastKeys) {
+				mountedToastKeys.add(hoverToastKey(pos, toast.id));
+			}
+			if (mountedPositions) {
+				mountedPositions.add(pos);
+			}
+			if (!toast.exiting) {
+				liveInstanceIds.add(toast.instanceId);
+				currentLive.push(toast);
+				liveIds.add(toast.id);
+				if (liveToastKeys) {
+					liveToastKeys.set(hoverToastKey(pos, toast.id), toast.id);
+				}
+			}
+		}
+
 		for (const [key, timer] of timersRef.current) {
-			if (!toastKeys.has(key)) {
+			if (!liveInstanceIds.has(key)) {
 				clearTimeout(timer);
 				timersRef.current.delete(key);
 			}
@@ -636,73 +803,72 @@ export function Toaster({
 			if (!toastIds.has(id)) handlersCache.current.delete(id);
 		}
 
-		const currentLive = toasts.filter((t) => !t.exiting);
-		const liveIds = new Set(currentLive.map((t) => t.id));
-		const liveToastKeys = new Map<string, string>();
-		for (const toast of currentLive) {
-			liveToastKeys.set(
-				hoverToastKey(toast.position ?? position, toast.id),
-				toast.id,
-			);
-		}
-		const mountedToastKeys = new Set(
-			toasts.map((t) => hoverToastKey(t.position ?? position, t.id)),
-		);
-		const mountedPositions = new Set(
-			toasts.map((t) => t.position ?? position),
-		);
-
 		// Release hover locks once their toast or navigation viewport unmounts
 		// (or moves position) so auto-dismiss timers cannot deadlock, while
 		// preserving locks across same-node swaps during an in-flight exit.
-		for (const key of [...hoveredKeysRef.current]) {
-			if (key.startsWith("viewport:")) {
-				const hoveredPos = key.slice("viewport:".length) as KineticPosition;
-				if (!navigation || !mountedPositions.has(hoveredPos)) {
+		if (hasHoverLocks && mountedPositions && mountedToastKeys) {
+			for (const key of [...hoveredKeysRef.current]) {
+				if (key.startsWith("viewport:")) {
+					const hoveredPos = key.slice("viewport:".length) as KineticPosition;
+					if (!navigation || !mountedPositions.has(hoveredPos)) {
+						hoveredKeysRef.current.delete(key);
+					}
+				} else if (navigation || !mountedToastKeys.has(key)) {
 					hoveredKeysRef.current.delete(key);
 				}
-			} else if (navigation || !mountedToastKeys.has(key)) {
-				hoveredKeysRef.current.delete(key);
 			}
 		}
 
 		setSelectedIds((prev) => pruneSelectedIds(prev, currentLive, position));
 
 		setActiveId((prev) => {
-			let hoveredActive: string | undefined;
-			for (const key of hoveredKeysRef.current) {
-				if (key.startsWith("viewport:")) {
-					const hoveredPos = key.slice("viewport:".length) as KineticPosition;
-					const selectedAtPos = selectedByPosRef.current.get(hoveredPos);
-					if (selectedAtPos && liveIds.has(selectedAtPos)) {
-						hoveredActive = selectedAtPos;
-						continue;
+			if (hoveredKeysRef.current.size > 0) {
+				let hoveredActive: string | undefined;
+				for (const key of hoveredKeysRef.current) {
+					if (key.startsWith("viewport:")) {
+						const hoveredPos = key.slice("viewport:".length) as KineticPosition;
+						const selectedAtPos = selectedByPosRef.current.get(hoveredPos);
+						if (selectedAtPos && liveIds.has(selectedAtPos)) {
+							hoveredActive = selectedAtPos;
+							continue;
+						}
+						for (let i = currentLive.length - 1; i >= 0; i--) {
+							if ((currentLive[i].position ?? position) === hoveredPos) {
+								hoveredActive = currentLive[i].id;
+								break;
+							}
+						}
+					} else if (liveToastKeys) {
+						const liveId = liveToastKeys.get(key);
+						if (liveId) hoveredActive = liveId;
 					}
-					const posLive = currentLive.filter(
-						(t) => (t.position ?? position) === hoveredPos,
-					);
-					const nextSelected = posLive[posLive.length - 1]?.id;
-					if (nextSelected) hoveredActive = nextSelected;
-				} else {
-					const liveId = liveToastKeys.get(key);
-					if (liveId) hoveredActive = liveId;
 				}
+				if (hoveredActive !== undefined) return hoveredActive;
 			}
-			if (hoveredActive !== undefined) return hoveredActive;
 			if (prev === undefined || liveIds.has(prev)) return prev;
 			return latestRef.current;
 		});
 
 		schedule(toasts);
-		// Recompute every pass so `maxAge` prop changes take effect and so
-		// stale timers from removed/updated toast instances are dropped.
-		// Each delay is computed as `max - (now - createdAt)`, so rebuilding
-		// the timer for an existing toast preserves its absolute deadline.
-		clearAllMaxAgeTimers();
+
+		// Only rebuild all max-age timers when the Toaster `maxAge` prop
+		// itself changes; normal toast updates prune removed/exiting keys and
+		// schedule only newly added or replaced instances.
+		if (prevMaxAgeRef.current !== maxAge) {
+			prevMaxAgeRef.current = maxAge;
+			clearAllMaxAgeTimers();
+		} else {
+			for (const [key, timer] of maxAgeTimersRef.current) {
+				if (!liveInstanceIds.has(key)) {
+					clearTimeout(timer);
+					maxAgeTimersRef.current.delete(key);
+				}
+			}
+		}
 		scheduleMaxAge(toasts);
 	}, [
 		toasts,
-		selectedIds,
+		maxAge,
 		schedule,
 		scheduleMaxAge,
 		clearAllMaxAgeTimers,
@@ -776,25 +942,33 @@ export function Toaster({
 		return handlers;
 	}, []);
 
-	const getViewportStyle = useCallback(
-		(pos: KineticPosition): CSSProperties | undefined =>
-			viewportStyle(pos, offset, style),
+	const viewportStyleCache = useMemo(
+		() => new Map<KineticPosition, CSSProperties | undefined>(),
+		// biome-ignore lint/correctness/useExhaustiveDependencies: reset cache when offset or style changes
 		[offset, style],
 	);
 
-	const viewportModels = deriveViewportModels({
-		toasts,
-		fallbackPosition: position,
-		selectedIds,
-		navigation,
-	});
+	const getViewportStyle = useCallback(
+		(pos: KineticPosition): CSSProperties | undefined => {
+			if (viewportStyleCache.has(pos)) return viewportStyleCache.get(pos);
+			const computed = viewportStyle(pos, offset, style);
+			viewportStyleCache.set(pos, computed);
+			return computed;
+		},
+		[viewportStyleCache, offset, style],
+	);
 
-	selectedByPosRef.current.clear();
-	for (const model of viewportModels) {
-		if (model.selectedId) {
-			selectedByPosRef.current.set(model.position, model.selectedId);
-		}
-	}
+	const { models: viewportModels, selectedByPos } = useMemo(
+		() =>
+			deriveViewportModels({
+				toasts,
+				fallbackPosition: position,
+				selectedIds,
+				navigation,
+			}),
+		[toasts, position, selectedIds, navigation],
+	);
+	selectedByPosRef.current = selectedByPos;
 
 	const navigate = useCallback(
 		(pos: KineticPosition, dir: -1 | 1) => {
@@ -858,8 +1032,7 @@ export function Toaster({
 		// than unmounting + remounting (which would re-render abruptly).
 		if (navigation && model.selectedId) {
 			const selected =
-				model.items.find((toast) => toast.id === model.selectedId) ??
-				model.items[model.items.length - 1];
+				model.displayItem ?? model.items[model.items.length - 1];
 			if (!selected) return null;
 			const h = getHandlers(selected.id, model.position);
 			const vh = getViewportHandlers(model.position);
@@ -888,6 +1061,7 @@ export function Toaster({
 						performanceMode={selected.performanceMode}
 						effects={selected.effects}
 						exiting={selected.exiting}
+						reducedMotion={prefersReducedMotion}
 						autoExpandDelayMs={selected.autoExpandDelayMs}
 						autoCollapseDelayMs={selected.autoCollapseDelayMs}
 						refreshKey={selected.instanceId}
@@ -935,6 +1109,7 @@ export function Toaster({
 							performanceMode={item.performanceMode}
 							effects={item.effects}
 							exiting={item.exiting}
+							reducedMotion={prefersReducedMotion}
 							autoExpandDelayMs={item.autoExpandDelayMs}
 							autoCollapseDelayMs={item.autoCollapseDelayMs}
 							refreshKey={item.instanceId}
